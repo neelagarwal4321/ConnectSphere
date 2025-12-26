@@ -1,0 +1,175 @@
+"""
+Opportunity Detection Agent - Ranks contacts by opportunity value
+"""
+
+import logging
+from typing import Optional, Dict, List
+from datetime import datetime
+import numpy as np
+from sklearn.metrics.pairwise import cosine_similarity
+
+from .models import Contact, OpportunityScore, AgentState
+
+logger = logging.getLogger(__name__)
+
+
+class OpportunityDetectionAgent:
+    """
+    Ranks contacts by opportunity value for a given goal.
+    
+    Scoring formula:
+    total_score = α*semantic_relevance + β*strength_score + γ*graph_proximity + δ*recency
+    
+    Default weights: α=0.4, β=0.3, γ=0.2, δ=0.1
+    """
+    
+    def __init__(self, weights: Optional[Dict[str, float]] = None):
+        self.weights = weights or {
+            'alpha': 0.4,   # Semantic relevance
+            'beta': 0.3,    # Relationship strength
+            'gamma': 0.2,   # Graph proximity
+            'delta': 0.1    # Recency
+        }
+    
+    def compute_semantic_score(self, contact_emb: np.ndarray, goal_emb: np.ndarray) -> float:
+        """Compute cosine similarity between contact and goal"""
+        if goal_emb is None:
+            return 0.0
+        sim = cosine_similarity(contact_emb.reshape(1, -1), goal_emb.reshape(1, -1))[0][0]
+        return max(0.0, sim)  # Ensure non-negative
+    
+    def compute_graph_score(self, graph, user_id: str, contact_id: str) -> float:
+        """Compute graph proximity score (lower distance = higher score)"""
+        distance = 1.0  # Default for simplified implementation
+        return 1.0 / (1.0 + distance)
+    
+    def compute_recency_score(self, last_interaction: Optional[datetime]) -> float:
+        """Score based on recency of last interaction"""
+        if not last_interaction:
+            return 0.0
+        
+        days_ago = (datetime.now() - last_interaction).days
+        if days_ago < 7:
+            return 1.0
+        elif days_ago < 30:
+            return 0.8
+        elif days_ago < 90:
+            return 0.5
+        elif days_ago < 180:
+            return 0.3
+        else:
+            return 0.1
+    
+    def generate_explanation(self, contact: Contact, scores: Dict[str, float]) -> str:
+        """Generate human-readable explanation for ranking"""
+        reasons = []
+        
+        if scores['semantic'] > 0.6:
+            reasons.append(f"Strong skill match ({scores['semantic']:.2f})")
+        if scores['strength'] > 0.5:
+            reasons.append(f"Strong relationship ({scores['strength']:.2f})")
+        if scores['graph'] > 0.7:
+            reasons.append("Close in your network")
+        if scores['recency'] > 0.5:
+            reasons.append("Recent interaction")
+        
+        if not reasons:
+            reasons.append("Potential weak tie opportunity")
+        
+        return " | ".join(reasons)
+    
+    def extract_evidence(self, contact: Contact, goal: str) -> List[str]:
+        """Extract evidence snippets supporting the match"""
+        evidence = []
+        
+        if contact.company:
+            evidence.append(f"Works at {contact.company}")
+        
+        if contact.skills:
+            relevant_skills = [s for s in contact.skills if any(word in goal.lower() for word in s.split())]
+            if relevant_skills:
+                evidence.append(f"Skills: {', '.join(relevant_skills[:3])}")
+        
+        if contact.mutual_connections:
+            evidence.append(f"{len(contact.mutual_connections)} mutual connections")
+        
+        if contact.headline:
+            evidence.append(f"Role: {contact.headline[:100]}")
+        
+        return evidence
+    
+    def __call__(self, state: AgentState) -> AgentState:
+        """Detect and rank opportunities"""
+        logger.info("🎯 Opportunity Detection Agent: Starting...")
+        
+        try:
+            contacts = state['contacts']
+            goal_embedding = state['retrieved_context'].get('goal_embedding')
+            graph = state['retrieved_context'].get('graph')
+            goal = state.get('campaign_goal', '')
+            user_id = state['user_id']
+            
+            if not goal:
+                logger.warning("No campaign goal specified, using default ranking")
+            
+            # Score each contact
+            opportunities = []
+            for contact in contacts:
+                # Individual scores
+                semantic_score = self.compute_semantic_score(
+                    contact.embedding, goal_embedding
+                ) if contact.embedding is not None else 0.0
+                
+                strength_score = contact.strength_score
+                graph_score = self.compute_graph_score(graph, user_id, contact.id)
+                recency_score = self.compute_recency_score(contact.last_interaction)
+                
+                # Combined score
+                total_score = (
+                    self.weights['alpha'] * semantic_score +
+                    self.weights['beta'] * strength_score +
+                    self.weights['gamma'] * graph_score +
+                    self.weights['delta'] * recency_score
+                )
+                
+                scores = {
+                    'semantic': semantic_score,
+                    'strength': strength_score,
+                    'graph': graph_score,
+                    'recency': recency_score
+                }
+                
+                opportunity = OpportunityScore(
+                    contact_id=contact.id,
+                    contact_name=contact.name,
+                    total_score=total_score,
+                    semantic_score=semantic_score,
+                    strength_score=strength_score,
+                    graph_score=graph_score,
+                    recency_score=recency_score,
+                    explanation=self.generate_explanation(contact, scores),
+                    evidence=self.extract_evidence(contact, goal)
+                )
+                opportunities.append(opportunity)
+            
+            # Sort by total score
+            opportunities.sort(key=lambda x: x.total_score, reverse=True)
+            
+            logger.info(f"✅ Ranked {len(opportunities)} opportunities")
+            if opportunities:
+                logger.info(f"   Top 3: {[o.contact_name for o in opportunities[:3]]}")
+            
+            return {
+                **state,
+                'ranked_opportunities': opportunities,
+                'next_action': 'await_selection'
+            }
+            
+        except Exception as e:
+            logger.error(f"❌ Opportunity Detection Agent failed: {e}")
+            return {
+                **state,
+                'ranked_opportunities': [],
+                'next_action': 'error',
+                'errors': state.get('errors', []) + [f"OpportunityDetectionAgent: {str(e)}"]
+            }
